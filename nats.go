@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/knadh/koanf"
@@ -18,6 +19,7 @@ import (
 )
 
 type Nats struct {
+	mu          sync.RWMutex
 	configData  []byte
 	conf        *koanf.Koanf
 	multi       bool
@@ -40,7 +42,16 @@ type connection struct {
 var NATS = &Nats{}
 var logger = gologger.GetLogger()
 
+func credentialPath(base, configured string) string {
+	if strings.TrimSpace(configured) == "" {
+		return ""
+	}
+	return filepath.Join(base, configured)
+}
+
 func (m *Nats) Init(configData []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	path, _ := filepath.Abs(filepath.Dir(os.Args[0]))
 	m.configData = configData
 	m.conf = koanf.New(".")
@@ -53,8 +64,14 @@ func (m *Nats) Init(configData []byte) {
 		m.tags = make([]string, 0)
 		m.multi = m.conf.Bool("go.data.nats.multi")
 		if m.multi {
-			tags := strings.Split(m.conf.String("go.data.nats.conns"), ",")
-			m.tags = tags
+			rawTags := strings.Split(m.conf.String("go.data.nats.conns"), ",")
+			m.tags = make([]string, 0, len(rawTags))
+			for _, rawTag := range rawTags {
+				if tag := strings.TrimSpace(rawTag); tag != "" {
+					m.tags = append(m.tags, tag)
+				}
+			}
+			tags := m.tags
 			for _, tag := range tags {
 				conn := &connection{
 					uri:       m.conf.String("go.data.nats." + tag + ".uri"),
@@ -62,7 +79,7 @@ func (m *Nats) Init(configData []byte) {
 					password:  m.conf.String("go.data.nats." + tag + ".password"),
 					token:     m.conf.String("go.data.nats." + tag + ".token"),
 					nkeysSeed: m.conf.String("go.data.nats." + tag + ".nkeys_seed"),
-					jwtCreds:  filepath.Join(path, m.conf.String("go.data.nats."+tag+".jwt_creds")),
+					jwtCreds:  credentialPath(path, m.conf.String("go.data.nats."+tag+".jwt_creds")),
 				}
 				options := getDefaultNatsOptions()
 				if conn.user != "" && conn.password != "" {
@@ -99,7 +116,7 @@ func (m *Nats) Init(configData []byte) {
 				password:  m.conf.String("go.data.nats.password"),
 				token:     m.conf.String("go.data.nats.token"),
 				nkeysSeed: m.conf.String("go.data.nats.nkeys_seed"),
-				jwtCreds:  filepath.Join(path, m.conf.String("go.data.nats.jwt_creds")),
+				jwtCreds:  credentialPath(path, m.conf.String("go.data.nats.jwt_creds")),
 			}
 			options := getDefaultNatsOptions()
 			if conn.user != "" && conn.password != "" {
@@ -147,9 +164,22 @@ func (m *Nats) Init(configData []byte) {
 // }
 
 func (m *Nats) GetConnection(tag ...string) (*connection, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.getConnectionLocked(tag...)
+}
+
+func (m *Nats) getConnectionLocked(tag ...string) (*connection, error) {
+	if m.connections == nil {
+		return nil, errors.New("nats is not initialized")
+	}
 	if !m.multi {
-		if m.connections["0"].Conn.IsConnected() {
-			return m.connections["0"], nil
+		conn := m.connections["0"]
+		if conn == nil {
+			return nil, errors.New("default connection is not configured")
+		}
+		if conn.Conn != nil && !conn.Conn.IsClosed() {
+			return conn, nil
 		} else {
 			conn := m.connections["0"]
 			opts := getDefaultNatsOptions()
@@ -187,10 +217,13 @@ func (m *Nats) GetConnection(tag ...string) (*connection, error) {
 	if _, ok := m.connections[tag[0]]; !ok {
 		return nil, errors.New("connection not found for tag: " + tag[0])
 	}
-	if m.connections[tag[0]].Conn.IsConnected() {
-		return m.connections[tag[0]], nil
+	conn := m.connections[tag[0]]
+	if conn == nil {
+		return nil, errors.New("connection is nil for tag: " + tag[0])
+	}
+	if conn.Conn != nil && !conn.Conn.IsClosed() {
+		return conn, nil
 	} else {
-		conn := m.connections[tag[0]]
 		opts := getDefaultNatsOptions()
 		if conn.user != "" && conn.password != "" {
 			opts = append(opts, nats.UserInfo(conn.user, conn.password))
@@ -222,14 +255,27 @@ func (m *Nats) GetConnection(tag ...string) (*connection, error) {
 }
 
 func (m *Nats) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.connections == nil {
+		return
+	}
 	if !m.multi {
-		if len(m.connections["0"].Subs) > 0 {
-			for _, topic := range m.connections["0"].Subs {
-				topic.Unsubscribe()
+		conn := m.connections["0"]
+		if conn == nil {
+			return
+		}
+		if len(conn.Subs) > 0 {
+			for _, topic := range conn.Subs {
+				if topic != nil {
+					_ = topic.Unsubscribe()
+				}
 			}
 		}
-		m.connections["0"].Conn.Close()
-		logger.Info("disconnect Nats server success, server: " + m.connections["0"].uri)
+		if conn.Conn != nil {
+			conn.Conn.Close()
+		}
+		logger.Info("disconnect Nats server success, server: " + conn.uri)
 		delete(m.connections, "0")
 	} else {
 		for tag, _ := range m.connections {
@@ -238,7 +284,9 @@ func (m *Nats) Close() {
 					topic.Unsubscribe()
 				}
 			}
-			m.connections[tag].Conn.Close()
+			if m.connections[tag].Conn != nil {
+				m.connections[tag].Conn.Close()
+			}
 			logger.Info("disconnect Nats server success, tag: " + tag + ", server: " + m.connections[tag].uri)
 			delete(m.connections, tag)
 		}
@@ -246,10 +294,18 @@ func (m *Nats) Close() {
 }
 
 func (m *Nats) Check() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.connections == nil {
+		return errors.New("nats is not initialized")
+	}
 	var err error
 	if m.multi {
 		for tag, conn := range m.connections {
-			if !conn.Conn.IsConnected() {
+			if conn == nil {
+				return errors.New("nil nats connection")
+			}
+			if conn.Conn == nil || conn.Conn.IsClosed() {
 				logger.Error("Nats client not connected, tag: " + tag)
 				opts := getDefaultNatsOptions()
 				if conn.user != "" && conn.password != "" {
@@ -280,7 +336,10 @@ func (m *Nats) Check() error {
 		}
 	} else {
 		conn := m.connections["0"]
-		if !conn.Conn.IsConnected() {
+		if conn == nil {
+			return errors.New("default connection is not configured")
+		}
+		if conn.Conn == nil || conn.Conn.IsClosed() {
 			logger.Error("Nats client not connected")
 			opts := getDefaultNatsOptions()
 			if conn.user != "" && conn.password != "" {
@@ -317,15 +376,24 @@ func safeHandler(handler nats.MsgHandler) nats.MsgHandler {
 	return func(msg *nats.Msg) {
 		defer func() {
 			if r := recover(); r != nil {
-				logger.Error("Nats message handler panic: " + msg.Subject + ", error: " + r.(string))
+				subject := "<nil>"
+				if msg != nil {
+					subject = msg.Subject
+				}
+				logger.Error("Nats message handler panic: " + subject + ", error: " + fmt.Sprintf("%v", r))
 			}
 		}()
+		if handler == nil {
+			return
+		}
 		handler(msg)
 	}
 }
 
 func (m *Nats) Subscribe(tag, topic string, handlerFunc nats.MsgHandler) error {
-	conn, err := m.GetConnection(tag)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	conn, err := m.getConnectionLocked(tag)
 	if err != nil {
 		return err
 	}
@@ -338,14 +406,22 @@ func (m *Nats) Subscribe(tag, topic string, handlerFunc nats.MsgHandler) error {
 	if tag == "" {
 		tag = "0"
 	}
-	m.connections[tag].Subs[topic] = subs
+	if conn.Subs == nil {
+		conn.Subs = make(map[string]*nats.Subscription)
+	}
+	conn.Subs[topic] = subs
 	return nil
 }
 
 func (m *Nats) Publish(tag, topic string, payload []byte) error {
-	conn, err := m.GetConnection(tag)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	conn, err := m.getConnectionLocked(tag)
 	if err != nil {
 		return err
+	}
+	if conn == nil || conn.Conn == nil || conn.Conn.IsClosed() {
+		return errors.New("nats connection is unavailable")
 	}
 	if err := conn.Conn.Publish(topic, payload); err != nil {
 		logger.Error("publish topic failed, topic: " + topic + ", err: " + err.Error())
@@ -355,7 +431,9 @@ func (m *Nats) Publish(tag, topic string, payload []byte) error {
 }
 
 func (m *Nats) SubscribeQueue(tag, topic, queueName string, handlerFunc nats.MsgHandler) error {
-	conn, err := m.GetConnection(tag)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	conn, err := m.getConnectionLocked(tag)
 	if err != nil {
 		return err
 	}
@@ -368,7 +446,10 @@ func (m *Nats) SubscribeQueue(tag, topic, queueName string, handlerFunc nats.Msg
 	if tag == "" {
 		tag = "0"
 	}
-	m.connections[tag].Subs[fmt.Sprintf("%s_%s", topic, queueName)] = subs
+	if conn.Subs == nil {
+		conn.Subs = make(map[string]*nats.Subscription)
+	}
+	conn.Subs[fmt.Sprintf("%s_%s", topic, queueName)] = subs
 	return nil
 }
 
@@ -499,6 +580,9 @@ func (m *Nats) SubscribeStream(tag, streamName, consumerName string, handlerFunc
 				logger.Error("JetStream message handler panic: " + msg.Subject() + ", error: " + fmt.Sprintf("%v", r))
 			}
 		}()
+		if handlerFunc == nil {
+			return
+		}
 		handlerFunc(msg)
 	}
 
@@ -579,15 +663,28 @@ func (m *Nats) DeleteConsumer(tag, streamName, consumerName string) error {
 }
 
 func (m *Nats) UnSubscribe(tag string, topics ...string) error {
-	conn, err := m.GetConnection(tag)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	conn, err := m.getConnectionLocked(tag)
 	if err != nil {
 		return err
 	}
+	if tag == "" && !m.multi {
+		tag = "0"
+	}
+	if conn.Subs == nil {
+		return nil
+	}
 	for _, topic := range topics {
-		conn.Subs[topic].Unsubscribe()
+		sub := conn.Subs[topic]
+		if sub == nil {
+			continue
+		}
+		if err := sub.Unsubscribe(); err != nil {
+			return err
+		}
 		delete(conn.Subs, topic)
 	}
-	m.connections[tag] = conn
 	return nil
 }
 

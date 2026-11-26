@@ -22,7 +22,7 @@ func TestNats(t *testing.T) {
 	NATS.Init([]byte(str))
 	conn, err := NATS.GetConnection()
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("NATS server unavailable: %v", err)
 	}
 	if !conn.Conn.IsConnected() {
 		t.Fatal("Nats server not connected")
